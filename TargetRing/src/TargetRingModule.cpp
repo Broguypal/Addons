@@ -116,6 +116,17 @@ constexpr unsigned char kTargetTypeObject = 3;
 // 0 = use the display position, 1 = skip objects entirely, 2 = old behaviour.
 int g_object_mode = 0;
 Ring g_rings[kMaxRings] {};
+SRWLOCK g_ring_lock = SRWLOCK_INIT;
+unsigned long g_ring_gen = 0;
+
+struct Kept {
+    DWORD index = 0;
+    unsigned long gen = 0;
+    float heading = 0.0f;
+    bool has_heading = false;
+};
+
+Kept g_kept[kMaxRings] {};
 MotionState g_motion[kMaxIndex] {};
 volatile bool g_samples_fresh = false;
 volatile int g_ring_count = 0;
@@ -363,6 +374,24 @@ long dev_DrawPrimitiveUP(DWORD type, unsigned count, void const* data, unsigned 
     return f ? f(d3d_device_, type, count, data, stride) : -1;
 }
 
+using fn_get_stream = long(__stdcall*)(void*, UINT, void**, UINT*);
+using fn_set_stream = long(__stdcall*)(void*, UINT, void*, UINT);
+using fn_release = unsigned long(__stdcall*)(void*);
+
+long dev_GetStreamSource(UINT number, void** buffer, UINT* stride) {
+    auto f = reinterpret_cast<fn_get_stream>(vtable_slot(g_device, 84));
+    return f ? f(d3d_device_, number, buffer, stride) : -1;
+}
+
+long dev_SetStreamSource(UINT number, void* buffer, UINT stride) {
+    auto f = reinterpret_cast<fn_set_stream>(vtable_slot(g_device, 83));
+    return f ? f(d3d_device_, number, buffer, stride) : -1;
+}
+
+void* saved_stream_ = nullptr;
+UINT saved_stride_ = 0;
+bool saved_stream_ok_ = false;
+
 D3DMATRIX cached_view_ {};
 D3DMATRIX cached_projection_ {};
 D3DMATRIX cached_view_projection_ {};
@@ -533,6 +562,12 @@ bool begin_draw_state() {
     dev_GetRenderState(D3DRS_ZWRITEENABLE, &saved_zwrite_);
     dev_GetRenderState(D3DRS_FOGENABLE, &saved_fog_);
     dev_GetTexture(0, &saved_texture_);
+    saved_stream_ = nullptr;
+    saved_stride_ = 0;
+    saved_stream_ok_ = dev_GetStreamSource(0, &saved_stream_, &saved_stride_) >= 0;
+    if (!saved_stream_ok_) {
+        saved_stream_ = nullptr;
+    }
 
     dev_SetTexture(0, nullptr);
     dev_SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
@@ -574,6 +609,18 @@ void end_draw_state() {
     dev_SetRenderState(D3DRS_ZWRITEENABLE, saved_zwrite_);
     dev_SetRenderState(D3DRS_FOGENABLE, saved_fog_);
     dev_SetVertexShader(saved_shader_);
+    if (saved_stream_ok_) {
+        dev_SetStreamSource(0, saved_stream_, saved_stride_);
+        if (saved_stream_) {
+            auto release = reinterpret_cast<fn_release>(
+                vtable_slot(reinterpret_cast<std::uintptr_t>(saved_stream_), 2));
+            if (release) {
+                release(saved_stream_);
+            }
+        }
+    }
+    saved_stream_ = nullptr;
+    saved_stream_ok_ = false;
     draw_state_active_ = false;
 }
 
@@ -1003,7 +1050,19 @@ void draw_all_rings() {
         return;
     }
 
-    int const count = g_ring_count;
+    static Ring rings[kMaxRings];
+    int count = 0;
+    unsigned long gen = 0;
+    AcquireSRWLockShared(&g_ring_lock);
+    count = g_ring_count;
+    if (count > kMaxRings) {
+        count = kMaxRings;
+    }
+    for (int i = 0; i < count; ++i) {
+        rings[i] = g_rings[i];
+    }
+    gen = g_ring_gen;
+    ReleaseSRWLockShared(&g_ring_lock);
     if (count <= 0) {
         return;
     }
@@ -1026,13 +1085,20 @@ void draw_all_rings() {
     DWORD const tick_count = GetTickCount();
 
     for (int i = 0; i < count && i < kMaxRings; ++i) {
-        Ring const& ring = g_rings[i];
+        Ring const& ring = rings[i];
         if (!ring.active || ring.radius <= 0.0f) {
             continue;
         }
 
         Position centre {};
-        Ring& live = g_rings[i];
+        Kept& kept = g_kept[i];
+        if (kept.index != ring.index || kept.gen != gen) {
+            kept = Kept {ring.index, gen, ring.heading, ring.has_heading};
+        }
+        struct {
+            float heading;
+            bool has_heading;
+        } live {kept.heading, kept.has_heading};
         float heading = live.heading;
         if (live_position(ring.index, centre, &heading)) {
             live.heading = heading;
@@ -1040,6 +1106,8 @@ void draw_all_rings() {
         } else {
             centre = smooth_ring_position(ring.index, ring.centre);
         }
+        kept.heading = live.heading;
+        kept.has_heading = live.has_heading;
 
         const bool marked = live.has_heading;
         // FFXI's third ground coordinate increases southward, so a heading taken
@@ -1462,7 +1530,9 @@ bool install_hook() {
 // the slot was only disabled here and released in DllMain, which can't wait.
 // install_hook() registers again on the next start.
 bool remove_hook() {
+    AcquireSRWLockExclusive(&g_ring_lock);
     g_ring_count = 0;
+    ReleaseSRWLockExclusive(&g_ring_lock);
     if (g_bus && g_bus_slot >= 0) {
         scenehook_unregister(g_bus, g_bus_slot, true);
         g_bus_slot = -1;
@@ -1508,10 +1578,13 @@ int __cdecl lua_status(lua_State* L) {
 }
 
 int __cdecl lua_clear(lua_State* L) {
+    AcquireSRWLockExclusive(&g_ring_lock);
     g_ring_count = 0;
     for (int i = 0; i < kMaxRings; ++i) {
         g_rings[i].active = false;
     }
+    ++g_ring_gen;
+    ReleaseSRWLockExclusive(&g_ring_lock);
 
     (void)L;
     return 0;
@@ -1519,11 +1592,6 @@ int __cdecl lua_clear(lua_State* L) {
 
 int __cdecl lua_add(lua_State* L) {
     if (g_lua.gettop(L) < 6) {
-        return 0;
-    }
-
-    int const slot = g_ring_count;
-    if (slot >= kMaxRings) {
         return 0;
     }
 
@@ -1535,10 +1603,19 @@ int __cdecl lua_add(lua_State* L) {
     ring.radius = static_cast<float>(g_lua.tonumber(L, 5));
     ring.color = static_cast<DWORD>(g_lua.tonumber(L, 6));
     ring.active = true;
-    g_samples_fresh = true;
 
-    g_rings[slot] = ring;
-    g_ring_count = slot + 1;
+    bool added = false;
+    AcquireSRWLockExclusive(&g_ring_lock);
+    int const slot = g_ring_count;
+    if (slot >= 0 && slot < kMaxRings) {
+        g_rings[slot] = ring;
+        g_ring_count = slot + 1;
+        added = true;
+    }
+    ReleaseSRWLockExclusive(&g_ring_lock);
+    if (added) {
+        g_samples_fresh = true;
+    }
     return 0;
 }
 
@@ -1586,7 +1663,9 @@ extern "C" __declspec(dllexport) int __cdecl luaopen__TargetRing(lua_State* L) {
 
     build_tables();
 
+    AcquireSRWLockExclusive(&g_ring_lock);
     g_ring_count = 0;
+    ReleaseSRWLockExclusive(&g_ring_lock);
     g_samples_fresh = false;
 
     g_lua.createtable(L, 0, 6);
