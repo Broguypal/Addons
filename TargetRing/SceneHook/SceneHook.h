@@ -189,6 +189,46 @@ inline void SCENEHOOK_ALIGN_STACK __fastcall owner_stub(void* renderer, void* un
     InterlockedDecrement(&bus->in_flight);
 }
 
+inline volatile LONG& hold_active() {
+    static volatile LONG active = 0;
+    return active;
+}
+
+inline HMODULE& hold_module() {
+    static HMODULE module = nullptr;
+    return module;
+}
+
+inline DWORD SCENEHOOK_ALIGN_STACK WINAPI hold_thread(void* param) {
+    SceneBus* bus = static_cast<SceneBus*>(param);
+    while (InterlockedCompareExchange(&bus->in_flight, 0, 0) != 0) {
+        Sleep(2);
+    }
+    Sleep(500);
+    HMODULE const self = hold_module();
+    hold_module() = nullptr;
+    InterlockedExchange(&hold_active(), 0);
+    FreeLibraryAndExitThread(self, 0);
+    return 0;
+}
+
+inline void hold_until_frame_leaves(SceneBus* bus) {
+    if (!bus || InterlockedCompareExchange(&hold_active(), 1, 0) != 0) {
+        return;
+    }
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            reinterpret_cast<LPCWSTR>(&hold_thread), &self) || !self) {
+        InterlockedExchange(&hold_active(), 0);
+        return;
+    }
+    hold_module() = self;
+    HANDLE const thread = CreateThread(nullptr, 0, &hold_thread, bus, 0, nullptr);
+    if (thread) {
+        CloseHandle(thread);
+    }
+}
+
 // Hand the frame to any live client other than `leaving`, or park it on the
 // trampoline if there are none. A single aligned pointer store, so a render
 // thread mid-jump sees either the old target or the new one, never a torn
@@ -550,6 +590,9 @@ inline void scenehook_unregister(SceneBus* bus, int slot, bool may_wait) {
         for (int spin = 0; spin < 1000
             && InterlockedCompareExchange(&bus->in_flight, 0, 0) != 0; ++spin) {
             Sleep(1);
+        }
+        if (InterlockedCompareExchange(&bus->in_flight, 0, 0) != 0) {
+            scenehook_detail::hold_until_frame_leaves(bus);
         }
     }
 }

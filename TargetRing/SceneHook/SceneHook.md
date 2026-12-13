@@ -157,6 +157,23 @@ only be appended to.
 
 32-bit only, which a `static_assert` enforces.
 
+## v2.2 (2026-12-13)
+
+**Compatible with v2.0 and v2.1 copies.** The bus layout and
+`SCENEHOOK_ABI_VERSION` (2) are unchanged.
+
+What changed:
+
+- A frame can still be inside a module's stub when the second that
+  `scenehook_unregister(..., true)` waits has passed: when the unload itself is
+  what the render thread is waiting for, the frame cannot finish until the
+  unload returns. The module then unmapped and the frame returned into code
+  that was gone. Now, when the wait runs out with a frame still inside, the
+  module takes one more reference on its own image and lets it go from a thread
+  of its own once the frame has left. Nothing is pinned for good, and a reload
+  in between shares the image.
+- Nothing to change in your module: the call is the same.
+
 ## v2.1 (2026-10-30)
 
 **Compatible with v2.0 copies.** The bus layout, the client table and
