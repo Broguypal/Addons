@@ -74,6 +74,12 @@ can be read. You do not need it to use TargetRing.
 The `SceneHook` folder is self-contained and reusable. Any addon that wants to
 draw in the 3D scene can copy it as-is; see `SceneHook/SceneHook.md`.
 
+## Changes in 3.0.6
+SceneHook v2.2: if the game is still inside TargetRing's draw hook when the
+addon unloads and can't leave within a second, TargetRing now stays in memory
+until it has, instead of leaving and crashing the game. Compatible with addons
+built against SceneHook v2.0 and v2.1.
+
 ## Changes in 3.0.5
 
 - The ring now puts the game's vertex stream back the way it found it after drawing. Before, it was left unset, which could affect whatever drew next (other addons or graphics wrappers).
